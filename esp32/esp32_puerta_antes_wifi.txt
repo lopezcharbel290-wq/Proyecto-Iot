@@ -1,0 +1,157 @@
+  /*
+  Estación ESP32 (exterior / puerta) — Sistema inteligente de seguridad para la entrada del hogar
+
+  Sensores:
+    HC-SR04  Trig -> GPIO 5, Echo -> GPIO 19 (con divisor 1k/2k), VCC -> 5V
+    TTP223   I/O  -> GPIO 21, VCC -> 3.3V
+
+  Publica por MQTT (formato acordado con el servidor):
+    iot/esp32-01/distancia  {"estacion":"esp32-01","sensor":"distancia","valor":42.5,"unidad":"cm"}
+    iot/esp32-01/tactil     {"estacion":"esp32-01","sensor":"tactil","valor":1,"unidad":"bool"}
+
+  Librería necesaria: PubSubClient (Nick O'Leary) — Arduino IDE > Library Manager.
+  Placa: "ESP32 Dev Module" (paquete esp32 de Espressif).
+*/
+#include <WiFi.h>
+#include <PubSubClient.h>
+
+// ======== CAMBIA ESTO ========
+const char* WIFI_SSID     = "CHARBEL6760";      // red de 2.4 GHz (el ESP32 no ve redes de 5 GHz)
+const char* WIFI_PASSWORD = "O6354q38";
+const char* MQTT_SERVER   = "192.168.137.1";          // IPv4 de la compu con Docker (ipconfig)
+const int   MQTT_PORT     = 1883;
+
+// 1 = solo imprime lecturas en el Monitor Serie (para probar el circuito sin Wi-Fi ni Docker)
+// 0 = además publica por MQTT al servidor
+#define SOLO_SERIAL 0
+// =============================
+
+const char* ESTACION = "esp32-01";
+
+const int PIN_TRIG   = 18;
+const int PIN_ECHO   = 19;
+const int PIN_TACTIL = 17;
+
+const unsigned long INTERVALO_MS = 1000;   // envío periódico
+const float DIST_MAX_CM = 400.0;           // sin eco = "lejos"
+
+WiFiClient wifiClient;
+PubSubClient mqtt(wifiClient);
+
+unsigned long ultimoEnvio = 0;
+int tactilAnterior = -1;
+
+// ---------- Sensores ----------
+float medirUnaVez() {
+  digitalWrite(PIN_TRIG, LOW);
+  delayMicroseconds(2);
+  digitalWrite(PIN_TRIG, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(PIN_TRIG, LOW);
+  unsigned long us = pulseIn(PIN_ECHO, HIGH, 30000);  // 30 ms ≈ 5 m
+  if (us == 0) return DIST_MAX_CM;
+  float cm = us / 58.0;
+  return cm > DIST_MAX_CM ? DIST_MAX_CM : cm;
+}
+
+float medirDistancia() {
+  // Mediana de 3 lecturas para quitar picos falsos
+  float a = medirUnaVez(); delay(30);
+  float b = medirUnaVez(); delay(30);
+  float c = medirUnaVez();
+  if ((a <= b && b <= c) || (c <= b && b <= a)) return b;
+  if ((b <= a && a <= c) || (c <= a && a <= b)) return a;
+  return c;
+}
+
+int leerTactil() {
+  return digitalRead(PIN_TACTIL) == HIGH ? 1 : 0;  // TTP223 en modo normal: HIGH al tocar
+}
+
+// ---------- Red ----------
+void conectarWiFi() {
+  if (WiFi.status() == WL_CONNECTED) return;
+  Serial.printf("Conectando a Wi-Fi \"%s\"", WIFI_SSID);
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  unsigned long inicio = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - inicio < 15000) {
+    delay(500);
+    Serial.print(".");
+  }
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.printf("\nWi-Fi OK. IP del ESP32: %s\n", WiFi.localIP().toString().c_str());
+  } else {
+    Serial.println("\nNo se pudo conectar al Wi-Fi (revisa nombre, contraseña y que sea 2.4 GHz).");
+  }
+}
+
+void conectarMQTT() {
+  if (mqtt.connected() || WiFi.status() != WL_CONNECTED) return;
+  Serial.printf("Conectando a MQTT %s:%d ... ", MQTT_SERVER, MQTT_PORT);
+  if (mqtt.connect("esp32-01")) {
+    Serial.println("OK");
+  } else {
+    Serial.printf("falló (estado %d). Revisa la IP, Docker y el Firewall (puerto 1883).\n", mqtt.state());
+  }
+}
+
+void publicar(const char* sensor, float valor, const char* unidad) {
+  char topico[48];
+  char payload[128];
+  snprintf(topico, sizeof(topico), "iot/%s/%s", ESTACION, sensor);
+  snprintf(payload, sizeof(payload),
+           "{\"estacion\":\"%s\",\"sensor\":\"%s\",\"valor\":%.1f,\"unidad\":\"%s\"}",
+           ESTACION, sensor, valor, unidad);
+  if (!SOLO_SERIAL && mqtt.connected()) {
+    mqtt.publish(topico, payload);
+  }
+  Serial.printf("%s -> %s\n", topico, payload);
+}
+
+// ---------- Programa ----------
+void setup() {
+  Serial.begin(115200);
+  delay(500);
+  pinMode(PIN_TRIG, OUTPUT);
+  pinMode(PIN_ECHO, INPUT);
+  pinMode(PIN_TACTIL, INPUT);
+  digitalWrite(PIN_TRIG, LOW);
+
+  Serial.println("\n=== Estación ESP32 (puerta) ===");
+  if (!SOLO_SERIAL) {
+    mqtt.setServer(MQTT_SERVER, MQTT_PORT);
+    conectarWiFi();
+    conectarMQTT();
+  } else {
+    Serial.println("Modo SOLO_SERIAL: no se usa Wi-Fi ni MQTT.");
+  }
+}
+
+void loop() {
+  if (!SOLO_SERIAL) {
+    static unsigned long ultimoIntento = 0;
+    if ((WiFi.status() != WL_CONNECTED || !mqtt.connected()) && millis() - ultimoIntento > 5000) {
+      ultimoIntento = millis();
+      conectarWiFi();
+      conectarMQTT();
+    }
+    mqtt.loop();
+  }
+
+  // El táctil se manda al momento en que cambia (un toque dura poco)
+  int tactil = leerTactil();
+  if (tactil != tactilAnterior) {
+    tactilAnterior = tactil;
+    publicar("tactil", tactil, "bool");
+  }
+
+  // Envío periódico de ambos sensores
+  if (millis() - ultimoEnvio >= INTERVALO_MS) {
+    ultimoEnvio = millis();
+    publicar("distancia", medirDistancia(), "cm");
+    publicar("tactil", tactil, "bool");
+  }
+
+  delay(20);
+}
